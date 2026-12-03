@@ -34,7 +34,7 @@ jobs:
           
           UPSTREAM_URLS = [
               "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/httpdns.list",
-              "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.list"
+              "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-and-telemetry.list"
           ]
 
           agh_domains = set()
