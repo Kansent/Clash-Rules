@@ -29,6 +29,7 @@ jobs:
           import sys
           import time
           import urllib.request
+          from collections import Counter
 
           RULES_DIR = "rules"
           OUTPUT_FILE = "agh_output/reject.txt"
@@ -38,8 +39,8 @@ jobs:
               "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-and-telemetry.list",
           ]
 
-          suffix = set()
-          exact = set()
+          suffix = set()  # +.abc.com -> ||abc.com^ (域名及所有子域)
+          exact = set()   # abc.com    -> |abc.com^  (仅域名本身)
 
 
           def is_ip(s):
@@ -50,14 +51,17 @@ jobs:
                   return False
 
 
-          def process_line(line):
+          def process_line(line, stats):
               line = line.split("#", 1)[0].strip()
               if not line:
+                  stats["empty/comment"] += 1
                   return
               low = line.lower()
               if low.startswith(("keyword:", "regexp:", "regex:")):
+                  stats["keyword/regex"] += 1
                   return
               if low.startswith("as") and low[2:].isdigit():
+                  stats["asn"] += 1
                   return
 
               if line.startswith("+.") or line.startswith("*."):
@@ -68,12 +72,22 @@ jobs:
                   target, bucket = line, exact
 
               target = target.strip().lower().strip(".")
+              if "," in target:
+                  # 出现这个计数说明有逗号格式（如 DOMAIN-SUFFIX,xxx），需要补解析
+                  stats["comma-format"] += 1
+                  return
               if not target or " " in target or is_ip(target):
+                  stats["invalid/ip"] += 1
                   return
               if "." not in target:
+                  stats["single-label"] += 1
                   print(f"skip single-label: {line}")
                   return
+              if target in bucket:
+                  stats["duplicate"] += 1
+                  return
               bucket.add(target)
+              stats["accepted"] += 1
 
 
           def fetch(url, retries=3):
@@ -89,6 +103,7 @@ jobs:
 
 
           def covered(domain, suffixes):
+              """domain 的任一父域（至少两段）是否已在 suffixes 中"""
               parts = domain.split(".")
               for i in range(len(parts) - 1):
                   if ".".join(parts[i:]) in suffixes:
@@ -96,17 +111,22 @@ jobs:
               return False
 
 
+          # ---------- 上游 ----------
           ok = 0
           for url in UPSTREAM_URLS:
               text = fetch(url)
               if text is None:
                   continue
               ok += 1
-              for line in text.splitlines():
-                  process_line(line)
+              stats = Counter()
+              lines = text.splitlines()
+              for line in lines:
+                  process_line(line, stats)
+              print(f"[upstream] {url.rsplit('/', 1)[-1]}: total_lines={len(lines)} {dict(stats)}")
           if ok == 0:
               sys.exit("All upstreams failed, abort.")
 
+          # ---------- 本地 ----------
           if os.path.isdir(RULES_DIR):
               for d in os.listdir(RULES_DIR):
                   if d.lower() != "reject":
@@ -115,12 +135,22 @@ jobs:
                   files = glob.glob(f"{base}/**/*.list", recursive=True) + \
                           glob.glob(f"{base}/**/*.txt", recursive=True)
                   for p in files:
+                      stats = Counter()
+                      n = 0
                       with open(p, encoding="utf-8") as f:
                           for line in f:
-                              process_line(line)
+                              n += 1
+                              process_line(line, stats)
+                      print(f"[local] {p}: total_lines={n} {dict(stats)}")
 
+          # ---------- 去重 ----------
           final_suffix = {d for d in suffix if not covered(d.split(".", 1)[1], suffix)}
           final_exact = {d for d in exact if not covered(d, suffix)}
+
+          print(f"[merge] suffix={len(suffix)} -> {len(final_suffix)} "
+                f"(被父域覆盖 {len(suffix) - len(final_suffix)})")
+          print(f"[merge] exact={len(exact)} -> {len(final_exact)} "
+                f"(被后缀规则覆盖 {len(exact) - len(final_exact)})")
 
           rules = sorted([f"||{d}^" for d in final_suffix] + [f"|{d}^" for d in final_exact])
           if not rules:
