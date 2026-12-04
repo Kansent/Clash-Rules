@@ -17,110 +17,134 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      - name: Convert Reject Domain Rules to AdGuard Home Format
+      - name: Convert reject rules to AdGuard Home format
         run: |
           mkdir -p agh_output
-          
-          python3 -c '
-          import os
+          python3 - <<'PY'
           import glob
-          import urllib.request
           import ipaddress
+          import os
+          import sys
+          import time
+          import urllib.request
 
           RULES_DIR = "rules"
           OUTPUT_FILE = "agh_output/reject.txt"
-          
+
           UPSTREAM_URLS = [
               "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/httpdns.list",
-              "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-and-telemetry.list"
+              "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-and-telemetry.list",
           ]
 
-          agh_domains = set()
+          suffix = set()
+          exact = set()
 
-          def is_valid_ip(target):
+
+          def is_ip(s):
               try:
-                  ipaddress.ip_network(target, strict=False)
+                  ipaddress.ip_network(s, strict=False)
                   return True
               except ValueError:
                   return False
 
-          def process_raw_line(line):
-              line = line.strip()
-              if not line or line.startswith("#") or line.startswith("keyword:"):
+
+          def process_line(line):
+              line = line.split("#", 1)[0].strip()
+              if not line:
+                  return
+              low = line.lower()
+              if low.startswith(("keyword:", "regexp:", "regex:")):
+                  return
+              if low.startswith("as") and low[2:].isdigit():
                   return
 
-              if line.upper().startswith("AS") and line[2:].isdigit():
-                  return
-
-              if line.startswith("+."):
-                  domain = line[2:]
+              if line.startswith("+.") or line.startswith("*."):
+                  target, bucket = line[2:], suffix
               elif line.startswith("full:"):
-                  domain = line[5:]
+                  target, bucket = line[5:], exact
               else:
-                  domain = line
+                  target, bucket = line, exact
 
-              domain = domain.strip()
-              if not domain:
+              target = target.strip().lower().strip(".")
+              if not target or " " in target or is_ip(target):
                   return
-
-              if is_valid_ip(domain):
+              if "." not in target:
+                  print(f"skip single-label: {line}")
                   return
+              bucket.add(target)
 
-              agh_domains.add(f"||{domain}^")
 
-          def fetch_and_process_url(url):
-              print(f"--> [Remote Upstream] Fetching from {url}...")
-              try:
-                  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                  with urllib.request.urlopen(req, timeout=15) as resp:
-                      content = resp.read().decode("utf-8", errors="ignore")
-                      for line in content.splitlines():
-                          process_raw_line(line)
-              except Exception as e:
-                  print(f"--> [Remote Upstream] Error fetching {url}: {e}")
+          def fetch(url, retries=3):
+              for i in range(retries):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          return r.read().decode("utf-8", errors="ignore")
+                  except Exception as e:
+                      print(f"fetch {url} failed ({i + 1}/{retries}): {e}")
+                      time.sleep(2 * (i + 1))
+              return None
 
-          for upstream in UPSTREAM_URLS:
-              fetch_and_process_url(upstream)
 
-          if os.path.exists(RULES_DIR):
+          def covered(domain, suffixes):
+              parts = domain.split(".")
+              for i in range(len(parts) - 1):
+                  if ".".join(parts[i:]) in suffixes:
+                      return True
+              return False
+
+
+          ok = 0
+          for url in UPSTREAM_URLS:
+              text = fetch(url)
+              if text is None:
+                  continue
+              ok += 1
+              for line in text.splitlines():
+                  process_line(line)
+          if ok == 0:
+              sys.exit("All upstreams failed, abort.")
+
+          if os.path.isdir(RULES_DIR):
               for d in os.listdir(RULES_DIR):
-                  if d.lower() == "reject":
-                      target_dir = os.path.join(RULES_DIR, d)
-                      files = glob.glob(f"{target_dir}/**/*.list", recursive=True) + glob.glob(f"{target_dir}/**/*.txt", recursive=True)
-                      
-                      for fpath in files:
-                          with open(fpath, "r", encoding="utf-8") as f:
-                              for line in f:
-                                  process_raw_line(line)
+                  if d.lower() != "reject":
+                      continue
+                  base = os.path.join(RULES_DIR, d)
+                  files = glob.glob(f"{base}/**/*.list", recursive=True) + \
+                          glob.glob(f"{base}/**/*.txt", recursive=True)
+                  for p in files:
+                      with open(p, encoding="utf-8") as f:
+                          for line in f:
+                              process_line(line)
 
-          if agh_domains:
-              with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-                  f.write("! Title: Reject Domain Rules for AdGuard Home\n")
-                  f.write("! Homepage: https://github.com/" + os.getenv("GITHUB_REPOSITORY", "") + "\n")
-                  f.write("! Total Count: " + str(len(agh_domains)) + "\n")
-                  f.write("! Upstream Sources:\n")
-                  for url in UPSTREAM_URLS:
-                      f.write(f"!   - {url}\n")
-                  f.write("\n")
-                  f.write("\n".join(sorted(agh_domains)))
-                  f.write("\n")
-              print(f"Successfully generated {len(agh_domains)} domain rules to {OUTPUT_FILE}")
-          else:
-              print("No valid reject domain rules found!")
-          '
+          final_suffix = {d for d in suffix if not covered(d.split(".", 1)[1], suffix)}
+          final_exact = {d for d in exact if not covered(d, suffix)}
 
-      - name: Deploy to AdGuard Home Branch
+          rules = sorted([f"||{d}^" for d in final_suffix] + [f"|{d}^" for d in final_exact])
+          if not rules:
+              sys.exit("No rules generated, abort.")
+
+          repo = os.getenv("GITHUB_REPOSITORY", "")
+          with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+              f.write("! Title: Reject Domain Rules for AdGuard Home\n")
+              f.write(f"! Homepage: https://github.com/{repo}\n")
+              f.write(f"! Updated: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}\n")
+              f.write(f"! Total Count: {len(rules)}\n")
+              f.write("! Upstream Sources:\n")
+              for u in UPSTREAM_URLS:
+                  f.write(f"!   - {u}\n")
+              f.write("\n" + "\n".join(rules) + "\n")
+          print(f"Generated {len(rules)} rules -> {OUTPUT_FILE}")
+          PY
+
+      - name: Deploy to adguardhome branch
         run: |
-          if [ -f "agh_output/reject.txt" ]; then
-            cd agh_output
-            git init
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add .
-            git commit -m "build: auto generate adguardhome reject rules"
-            git push -f https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git HEAD:adguardhome
-          else
-            echo "No reject file found, skip deployment."
-          fi
+          cd agh_output
+          git init -b adguardhome
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "build: adguardhome reject rules ($(date -u +%F))"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" adguardhome
